@@ -315,8 +315,35 @@ class AudioOutputLayer(torch.nn.Module):
         assert seq_len == 1, f"{cur_audio_logits.shape=}"
         assert head_past_codecs.dim() == 2 and head_past_codecs.shape[0] == batch_size, f"{head_past_codecs.shape=}"
 
+        # ===== Audio采样参数（硬编码） =====
+        AUDIO_TEMPERATURE = 0.6  
+        AUDIO_TOP_K = 20         
+        AUDIO_TOP_P = 1      
+        USE_SAMPLING = True      # 是否使用采样（False则用argmax）
+        
+        # 首次调用时打印参数
+        if not hasattr(self, '_sampling_params_printed'):
+            self._sampling_params_printed = True
+            print(f"\033[32m[Audio Sampling Config] USE_SAMPLING={USE_SAMPLING}, "
+                       f"TEMP={AUDIO_TEMPERATURE}, TOP_K={AUDIO_TOP_K}, TOP_P={AUDIO_TOP_P}\033[0m")
+        # ====================================
+
         if head_past_codecs.numel() == 0:
-            return cur_audio_logits, torch.argmax(cur_audio_logits, dim=-1)
+            # 没有历史，直接采样或argmax
+            if not USE_SAMPLING or AUDIO_TEMPERATURE == 0.0:
+                return cur_audio_logits, torch.argmax(cur_audio_logits, dim=-1)
+            else:
+                # 采样逻辑
+                scaled_logits = cur_audio_logits / AUDIO_TEMPERATURE
+                probs = torch.softmax(scaled_logits.squeeze(1), dim=-1)  # [batch_size, vocab_size]
+                
+                # Top-K
+                if AUDIO_TOP_K > 0 and AUDIO_TOP_K < vocab_size:
+                    probs = top_k_renorm_prob(probs, torch.tensor([AUDIO_TOP_K] * batch_size, device=probs.device))
+                
+                # Top-P采样
+                sampled_ids = top_p_sampling_from_probs(probs, torch.tensor([AUDIO_TOP_P] * batch_size, device=probs.device))
+                return cur_audio_logits, sampled_ids
 
         valid_mask = (head_past_codecs >= 0) & (head_past_codecs < vocab_size)
         safe_codecs = head_past_codecs.masked_fill(~valid_mask, 0)
@@ -343,7 +370,30 @@ class AudioOutputLayer(torch.nn.Module):
             penalized_audio_logits = cur_audio_logits - audio_alpha
         else:
             penalized_audio_logits = cur_audio_logits
-        return penalized_audio_logits, torch.argmax(penalized_audio_logits, dim=-1)
+        
+        # ===== 采样或Argmax =====
+        if not USE_SAMPLING or AUDIO_TEMPERATURE == 0.0:
+            # 贪婪模式（原来的逻辑）
+            if not hasattr(self, '_argmax_mode_printed'):
+                self._argmax_mode_printed = True
+                print(f"\033[33m[Audio Sampling] Using ARGMAX mode\033[0m")
+            return penalized_audio_logits, torch.argmax(penalized_audio_logits, dim=-1)
+        else:
+            # 采样模式
+            if not hasattr(self, '_sampling_mode_printed'):
+                self._sampling_mode_printed = True
+                print(f"\033[36m[Audio Sampling] Using SAMPLING mode (temp={AUDIO_TEMPERATURE}, top_k={AUDIO_TOP_K}, top_p={AUDIO_TOP_P})\033[0m")
+            
+            scaled_logits = penalized_audio_logits / AUDIO_TEMPERATURE
+            probs = torch.softmax(scaled_logits.squeeze(1), dim=-1)  # [batch_size, vocab_size]
+            
+            # Top-K
+            if AUDIO_TOP_K > 0 and AUDIO_TOP_K < vocab_size:
+                probs = top_k_renorm_prob(probs, torch.tensor([AUDIO_TOP_K] * batch_size, device=probs.device))
+            
+            # Top-P采样
+            sampled_ids = top_p_sampling_from_probs(probs, torch.tensor([AUDIO_TOP_P] * batch_size, device=probs.device))
+            return penalized_audio_logits, sampled_ids
 
     def batch_penalize_repetition(self, head_past_codecs, cur_audio_logits, audio_repetition_penalty, repetition_penalty_type):
         # print("repetition_penalty_type", repetition_penalty_type)
